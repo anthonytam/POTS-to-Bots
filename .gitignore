@@ -1,0 +1,18 @@
+node_modules/
+dist/
+*.log
+
+# Local secrets and config
+.env
+.env.local
+config/pots-to-bots.yaml
+
+# Editor/OS cruft
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Test/scratch audio
+tmp/
+*.local.*

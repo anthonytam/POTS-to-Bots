@@ -1,0 +1,61 @@
+# POTS to Bots configuration
+#
+# Copy to config/pots-to-bots.yaml and edit for your environment.
+# Secrets should be provided via environment variables (see .env.example)
+# and referenced here with dollar-brace VAR syntax, e.g. the password below.
+
+app:
+  name: "POTS to Bots"
+  stasisApp: "pots-to-bots"
+  logLevel: "info"
+
+asterisk:
+  # ARI HTTP endpoint on your FreePBX/Asterisk host.
+  ariUrl: "http://freepbx.local:8088"
+  username: "pots-to-bots"
+  password: "${ASTERISK_ARI_PASSWORD}"
+  externalMedia:
+    # Interface the bridge binds its RTP listener to.
+    bindHost: "0.0.0.0"
+    # Address Asterisk should send caller audio to. Must be reachable by
+    # Asterisk (the bridge host's LAN IP), NOT 0.0.0.0.
+    advertisedHost: "192.168.1.50"
+    portStart: 18000
+    portEnd: 18100
+    # slin16 = 16-bit signed linear PCM @ 16kHz.
+    format: "slin16"
+
+discord:
+  token: "${DISCORD_TOKEN}"
+  guildId: "123456789012345678"
+  # Optional: nickname the bot sets in the guild.
+  botNickname: "486-BOOT Gateway"
+
+ivr:
+  # These reference Asterisk sound files. "sound:custom/foo" plays
+  # /var/lib/asterisk/sounds/custom/foo.<ext>.
+  greetingSound: "sound:custom/pots-to-bots-main"
+  invalidSound: "sound:custom/pots-to-bots-invalid"
+  timeoutSound: "sound:custom/pots-to-bots-timeout"
+  maxAttempts: 3
+  digitTimeoutMs: 8000
+
+# DTMF digit -> Discord voice channel mapping.
+channels:
+  "1":
+    name: "General"
+    voiceChannelId: "111111111111111111"
+  "2":
+    name: "Raid Comms"
+    voiceChannelId: "222222222222222222"
+  "3":
+    name: "The Merge Conflict Panic Program"
+    voiceChannelId: "333333333333333333"
+
+# Audio pipeline selection.
+#   mode: "rtp"  -> real one-way caller audio from Asterisk external media.
+#   mode: "file" -> stream a local test file into Discord (proves the Discord side).
+audio:
+  mode: "rtp"
+  # Required only when mode is "file".
+  # testFilePath: "./assets/test-tone.wav"

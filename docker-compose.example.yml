@@ -1,0 +1,37 @@
+# Example docker-compose for POTS to Bots.
+# Copy to docker-compose.yml and adjust for your environment.
+#
+#   1. Create .env from .env.example and fill in secrets.
+#   2. Create config/pots-to-bots.yaml from the example and edit it.
+#   3. docker compose up --build
+
+services:
+  pots-to-bots:
+    build: .
+    container_name: pots-to-bots
+    restart: unless-stopped
+
+    # Secrets (DISCORD_TOKEN, ASTERISK_ARI_PASSWORD) come from .env.
+    env_file:
+      - .env
+
+    environment:
+      - NODE_ENV=production
+      # Path inside the container to the mounted config.
+      - POTS_TO_BOTS_CONFIG=/app/config/pots-to-bots.yaml
+
+    volumes:
+      # Mount the real config read-only.
+      - ./config/pots-to-bots.yaml:/app/config/pots-to-bots.yaml:ro
+      # Optional: mount a test audio file for audio.mode "file".
+      # - ./assets:/app/assets:ro
+
+    # Publish the RTP external-media port range so Asterisk can reach the
+    # bridge. This MUST match asterisk.externalMedia.portStart/portEnd in the
+    # config, and advertisedHost must be an address Asterisk can route to.
+    ports:
+      - "18000-18100:18000-18100/udp"
+
+    # If Asterisk/FreePBX runs on the same host, host networking can be simpler
+    # than publishing the port range (comment out `ports:` above if you do):
+    # network_mode: host
