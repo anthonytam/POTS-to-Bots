@@ -1,8 +1,8 @@
 import { generateDependencyReport } from "@discordjs/voice";
-import { Client, GatewayIntentBits } from "discord.js";
+import { Client, GatewayIntentBits, type Guild } from "discord.js";
 import type { Logger } from "../logging/logger.js";
 import { DiscordError } from "../util/errors.js";
-import type { AppConfig } from "../config/schema.js";
+import type { AppConfig, ChannelConfig } from "../config/schema.js";
 
 /**
  * Thin wrapper around the discord.js Client that owns login/lifecycle.
@@ -63,41 +63,51 @@ export class DiscordClient {
   }
 
   /**
-   * Validates that the configured guild exists and each configured voice
-   * channel is present and is actually a voice channel. Logs warnings for
-   * anything missing rather than hard-failing, since a caller may only ever
-   * use a subset of channels.
+   * Validates that each configured guild exists and its voice channel is
+   * present and is actually a voice channel. Logs warnings for anything
+   * missing rather than hard-failing, since a caller may only ever use a
+   * subset of channels.
    */
-  async validateChannels(
-    guildId: string,
-    voiceChannelIds: string[],
-  ): Promise<void> {
-    const guild = await this.client.guilds.fetch(guildId).catch(() => null);
-    if (!guild) {
-      throw new DiscordError(
-        `Configured Discord guild "${guildId}" not found or bot is not a member`,
-      );
+  async validateChannels(channels: ChannelConfig[]): Promise<void> {
+    const guildIds = [...new Set(channels.map((c) => c.guildId))];
+    const guilds = new Map<string, Guild>();
+
+    for (const guildId of guildIds) {
+      const guild = await this.client.guilds.fetch(guildId).catch(() => null);
+      if (!guild) {
+        throw new DiscordError(
+          `Configured Discord guild "${guildId}" not found or bot is not a member`,
+        );
+      }
+      guilds.set(guildId, guild);
     }
 
-    for (const channelId of voiceChannelIds) {
+    for (const { guildId, voiceChannelId, name } of channels) {
+      const guild = guilds.get(guildId)!;
       const channel = await guild.channels
-        .fetch(channelId)
+        .fetch(voiceChannelId)
         .catch(() => null);
       if (!channel) {
-        this.log.warn({ channelId }, "Configured voice channel not found");
+        this.log.warn(
+          { guildId, voiceChannelId, name },
+          "Configured voice channel not found",
+        );
         continue;
       }
       if (!channel.isVoiceBased()) {
         this.log.warn(
-          { channelId, type: channel.type },
+          { guildId, voiceChannelId, name, type: channel.type },
           "Configured channel is not a voice channel",
         );
       }
     }
 
     this.log.info(
-      { guildId, guildName: guild.name },
-      "Validated Discord guild and channels",
+      {
+        guilds: [...guilds.values()].map((g) => ({ guildId: g.id, guildName: g.name })),
+        channelCount: channels.length,
+      },
+      "Validated Discord guilds and channels",
     );
   }
 

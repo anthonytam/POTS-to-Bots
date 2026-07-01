@@ -42,7 +42,6 @@ const asteriskSchema = z.object({
 
 const discordSchema = z.object({
   token: z.string().min(1),
-  guildId: z.string().min(1),
   /** Optional friendly nickname the bot uses in the guild. */
   botNickname: z.string().optional(),
 });
@@ -57,6 +56,7 @@ const ivrSchema = z.object({
 
 const channelSchema = z.object({
   name: z.string().min(1),
+  guildId: z.string().min(1),
   voiceChannelId: z.string().min(1),
 });
 

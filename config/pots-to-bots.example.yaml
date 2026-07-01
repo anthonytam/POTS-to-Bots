@@ -28,7 +28,6 @@ asterisk:
 
 discord:
   token: "${DISCORD_TOKEN}"
-  guildId: "123456789012345678"
   # Optional: nickname the bot sets in the guild.
   botNickname: "486-BOOT Gateway"
 
@@ -41,16 +40,20 @@ ivr:
   maxAttempts: 3
   digitTimeoutMs: 8000
 
-# DTMF digit -> Discord voice channel mapping.
+# DTMF digit -> Discord voice channel mapping. Each option can target a
+# different guild; the bot must be a member with Connect/Speak on that channel.
 channels:
   "1":
     name: "General"
+    guildId: "123456789012345678"
     voiceChannelId: "111111111111111111"
   "2":
     name: "Raid Comms"
+    guildId: "123456789012345678"
     voiceChannelId: "222222222222222222"
   "3":
     name: "The Merge Conflict Panic Program"
+    guildId: "987654321098765432"
     voiceChannelId: "333333333333333333"
 
 # Audio pipeline selection.

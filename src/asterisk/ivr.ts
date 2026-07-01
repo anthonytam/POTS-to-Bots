@@ -9,8 +9,7 @@ export interface IvrResult {
 
 /**
  * Buffers DTMF digits arriving on a channel and lets callers await the next
- * one with a timeout. Digits pressed during a prompt are queued (barge-in
- * friendly) so they aren't lost between prompt playback and the read step.
+ * one with or without a timeout.
  */
 class DtmfCollector {
   private readonly queue: string[] = [];
@@ -32,6 +31,22 @@ class DtmfCollector {
       }
     };
     this.channel.on("ChannelDtmfReceived", this.handler);
+  }
+
+  /** Waits indefinitely for the next digit. */
+  wait(): Promise<string> {
+    const buffered = this.queue.shift();
+    if (buffered !== undefined) {
+      return Promise.resolve(buffered);
+    }
+    return new Promise<string>((resolve) => {
+      this.waiter = resolve;
+    });
+  }
+
+  /** Cancels a pending wait() without consuming a queued digit. */
+  cancelWait(): void {
+    this.waiter = null;
   }
 
   /** Waits up to timeoutMs for a digit. Resolves null on timeout. */
@@ -59,25 +74,79 @@ class DtmfCollector {
   }
 }
 
+interface PromptHandle {
+  finished: Promise<void>;
+  stop(): Promise<void>;
+}
+
 /**
- * Plays a media file on the channel and resolves when playback finishes.
- * Rejects only on ARI errors; a hangup during playback surfaces via the
- * caller's StasisEnd handling rather than here.
+ * Starts playback without waiting for it to finish. Call stop() to interrupt.
  */
-async function playPrompt(
+async function startPrompt(
   client: Client,
   channel: Channel,
   media: string,
   log: Logger,
-): Promise<void> {
+): Promise<PromptHandle> {
   const playback = client.Playback();
-  await new Promise<void>((resolve, reject) => {
-    playback.once("PlaybackFinished", () => resolve());
+  let finished = false;
+
+  const finishedPromise = new Promise<void>((resolve, reject) => {
+    playback.once("PlaybackFinished", () => {
+      finished = true;
+      resolve();
+    });
     channel.play({ media }, playback).catch((err: unknown) => {
       log.error({ err, media }, "Failed to start playback");
       reject(err);
     });
   });
+
+  return {
+    finished: finishedPromise,
+    async stop() {
+      if (finished) {
+        return;
+      }
+      try {
+        await playback.stop();
+      } catch (err) {
+        log.debug({ err, media }, "Playback stop failed (may have already ended)");
+      }
+      finished = true;
+    },
+  };
+}
+
+/**
+ * Plays a prompt while listening for DTMF. A digit pressed during playback
+ * stops the prompt immediately; if playback ends first, waits for a digit with
+ * the configured post-prompt timeout.
+ */
+async function collectDigitDuringPrompt(
+  client: Client,
+  channel: Channel,
+  media: string,
+  collector: DtmfCollector,
+  digitTimeoutMs: number,
+  log: Logger,
+): Promise<string | null> {
+  const prompt = await startPrompt(client, channel, media, log);
+
+  const duringPlayback = await Promise.race([
+    collector.wait().then((digit) => ({ kind: "digit" as const, digit })),
+    prompt.finished.then(() => ({ kind: "finished" as const })),
+  ]);
+
+  if (duringPlayback.kind === "digit") {
+    await prompt.stop();
+    return duringPlayback.digit;
+  }
+
+  collector.cancelWait();
+  const digit = await collector.next(digitTimeoutMs);
+  await prompt.stop();
+  return digit;
 }
 
 /**
@@ -98,32 +167,58 @@ export async function runIvr(params: {
   const { client, channel, ivr, channels, logger } = params;
   const log = logger.child({ component: "ivr" });
   const collector = new DtmfCollector(channel);
+  const promptForDigit = (media: string) =>
+    collectDigitDuringPrompt(
+      client,
+      channel,
+      media,
+      collector,
+      ivr.digitTimeoutMs,
+      log,
+    );
+
+  const resolveSelection = (digit: string): IvrResult | null => {
+    const selected = channels[digit];
+    if (!selected) {
+      return null;
+    }
+    log.info(
+      { selectedDigit: digit, discordChannelName: selected.name },
+      "Caller selected a channel",
+    );
+    return { digit, channel: selected };
+  };
 
   try {
     for (let attempt = 1; attempt <= ivr.maxAttempts; attempt++) {
       log.debug({ attempt }, "IVR attempt");
 
-      await playPrompt(client, channel, ivr.greetingSound, log);
-
-      const digit = await collector.next(ivr.digitTimeoutMs);
+      let digit = await promptForDigit(ivr.greetingSound);
 
       if (digit === null) {
         log.info({ attempt }, "No DTMF received before timeout");
-        await playPrompt(client, channel, ivr.timeoutSound, log);
-        continue;
+        digit = await promptForDigit(ivr.timeoutSound);
+      } else if (!channels[digit]) {
+        log.info({ selectedDigit: digit }, "Invalid selection");
+        digit = await promptForDigit(ivr.invalidSound);
+      } else {
+        return resolveSelection(digit) as IvrResult;
       }
 
-      const selected = channels[digit];
-      if (selected) {
-        log.info(
-          { selectedDigit: digit, discordChannelName: selected.name },
-          "Caller selected a channel",
-        );
-        return { digit, channel: selected };
+      const bargeInSelection = digit !== null ? resolveSelection(digit) : null;
+      if (bargeInSelection) {
+        return bargeInSelection;
       }
 
-      log.info({ selectedDigit: digit }, "Invalid selection");
-      await playPrompt(client, channel, ivr.invalidSound, log);
+      if (digit !== null) {
+        log.info({ selectedDigit: digit }, "Invalid selection");
+        digit = await promptForDigit(ivr.invalidSound);
+        const invalidBargeInSelection =
+          digit !== null ? resolveSelection(digit) : null;
+        if (invalidBargeInSelection) {
+          return invalidBargeInSelection;
+        }
+      }
     }
 
     log.info({ maxAttempts: ivr.maxAttempts }, "Exhausted IVR attempts");

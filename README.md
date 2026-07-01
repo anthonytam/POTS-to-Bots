@@ -137,10 +137,10 @@ exten => 486,1,NoOp(POTS to Bots bridge)
 
 1. Create an application + bot at the Discord Developer Portal.
 2. Copy the bot token into `.env` as `DISCORD_TOKEN`.
-3. Invite the bot to your guild with the **Connect** and **Speak** voice
+3. Invite the bot to each target guild with the **Connect** and **Speak** voice
   permissions (and **View Channel** for the target channels).
-4. Put your guild id in the config as `discord.guildId` and the voice channel
-  ids under `channels`.
+4. Put guild and voice channel ids under each `channels."<digit>"` entry (each
+  option can point at a different guild).
 
 No privileged gateway intents are required for the first draft (only `Guilds`
 and `GuildVoiceStates`).
@@ -170,12 +170,11 @@ full, commented example.
 | `asterisk.externalMedia.portStart/portEnd`            | UDP port range for RTP.                        |
 | `asterisk.externalMedia.format`                       | `ulaw` or `alaw` for two-way RTP (required).   |
 | `discord.token`                                       | Bot token (`${DISCORD_TOKEN}`).                |
-| `discord.guildId`                                     | Target guild id.                               |
 | `discord.botNickname`                                 | Optional bot nickname.                         |
 | `ivr.greetingSound` / `invalidSound` / `timeoutSound` | Asterisk media refs.                           |
 | `ivr.maxAttempts`                                     | Max IVR retries before hangup.                 |
 | `ivr.digitTimeoutMs`                                  | How long to wait for a DTMF digit.             |
-| `channels."<digit>"`                                  | Maps a DTMF digit to a Discord voice channel.  |
+| `channels."<digit>"`                                  | Maps a DTMF digit to a Discord voice channel (`name`, `guildId`, `voiceChannelId`). |
 | `audio.mode`                                          | `rtp` (two-way caller audio) or `file` (inbound test only). |
 | `audio.testFilePath`                                  | Local file path, required when `mode: file`.   |
 

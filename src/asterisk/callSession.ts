@@ -89,6 +89,7 @@ export class CallSession {
 
       const selectionLog = this.log.child({
         selectedDigit: result.digit,
+        discordGuildId: result.channel.guildId,
         discordChannelId: result.channel.voiceChannelId,
         discordChannelName: result.channel.name,
       });
@@ -100,7 +101,7 @@ export class CallSession {
       }
 
       const session = await this.deps.voiceManager.join(
-        this.deps.config.discord.guildId,
+        result.channel.guildId,
         result.channel.voiceChannelId,
       );
       selectionLog.info("Joined Discord voice channel");

@@ -39,12 +39,8 @@ class App {
   async start(): Promise<void> {
     await this.discord.login();
 
-    const voiceChannelIds = Object.values(this.config.channels).map(
-      (c) => c.voiceChannelId,
-    );
     await this.discord.validateChannels(
-      this.config.discord.guildId,
-      voiceChannelIds,
+      Object.values(this.config.channels),
     );
 
     const em = this.config.asterisk.externalMedia;
