@@ -2,7 +2,7 @@
   "name": "pots-to-bots",
   "version": "0.1.0",
   "private": true,
-  "description": "A cursed-but-real bridge between FreePBX/Asterisk and Discord voice. One-way phone audio into a Discord voice channel.",
+  "description": "A cursed-but-real bridge between FreePBX/Asterisk and Discord voice. Two-way phone ↔ Discord audio through a bot.",
   "license": "MIT",
   "type": "module",
   "engines": {

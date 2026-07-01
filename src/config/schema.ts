@@ -26,10 +26,11 @@ const externalMediaSchema = z.object({
   portStart: z.number().int().min(1).max(65535).default(18000),
   portEnd: z.number().int().min(1).max(65535).default(18100),
   /**
-   * External media audio format. slin16 = signed linear 16-bit PCM @ 16kHz,
-   * which is easy to transcode toward Discord's 48kHz stereo Opus.
+   * External media audio format. Use ulaw or alaw for two-way RTP.
+   * slin/slin16 work inbound only — Asterisk drops return RTP for dynamic
+   * payload types (no SDP on external media channels).
    */
-  format: z.string().min(1).default("slin16"),
+  format: z.enum(["ulaw", "alaw", "slin", "slin16"]).default("ulaw"),
 });
 
 const asteriskSchema = z.object({
@@ -104,6 +105,19 @@ export const configSchema = z
         code: z.ZodIssueCode.custom,
         path: ["audio", "testFilePath"],
         message: 'audio.testFilePath is required when audio.mode is "file"',
+      });
+    }
+
+    if (
+      cfg.audio.mode === "rtp" &&
+      (cfg.asterisk.externalMedia.format === "slin" ||
+        cfg.asterisk.externalMedia.format === "slin16")
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["asterisk", "externalMedia", "format"],
+        message:
+          'format must be "ulaw" or "alaw" for two-way RTP; slin/slin16 only work inbound (Asterisk drops return RTP for dynamic payload types)',
       });
     }
   });

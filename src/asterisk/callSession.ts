@@ -2,10 +2,12 @@ import type { Channel, Client } from "ari-client";
 import type { Logger } from "../logging/logger.js";
 import type { AppConfig } from "../config/schema.js";
 import type { DiscordVoiceConnectionManager } from "../discord/voiceConnectionManager.js";
+import type { ActiveVoiceSession } from "../discord/types.js";
 import { DiscordAudioSink } from "../audio/DiscordAudioSink.js";
 import { FileToDiscordAudioPipeline } from "../audio/FileAudioSource.js";
 import { AsteriskExternalMediaSource } from "../audio/AsteriskExternalMediaSource.js";
 import { AsteriskRtpToDiscordAudioPipeline } from "../audio/AsteriskRtpToDiscordAudioPipeline.js";
+import { DiscordToAsteriskAudioPipeline } from "../audio/DiscordToAsteriskAudioPipeline.js";
 import type { AudioPipeline } from "../audio/AudioPipeline.js";
 import {
   setupExternalMedia,
@@ -40,7 +42,8 @@ export class CallSession {
   private readonly deps: CallSessionDeps;
   private readonly log: Logger;
 
-  private pipeline: AudioPipeline | null = null;
+  private inboundPipeline: AudioPipeline | null = null;
+  private returnPipeline: AudioPipeline | null = null;
   private externalMedia: ExternalMediaResources | null = null;
   private mediaSource: AsteriskExternalMediaSource | null = null;
   private cleanedUp = false;
@@ -103,16 +106,16 @@ export class CallSession {
       selectionLog.info("Joined Discord voice channel");
 
       const sink = new DiscordAudioSink(session.player, selectionLog);
-      await this.startAudio(sink, selectionLog);
+      await this.startAudio(sink, session, selectionLog);
 
-      selectionLog.info("Call bridged to Discord; streaming caller audio");
+      selectionLog.info("Call bridged to Discord; two-way audio active");
     } catch (err) {
       this.log.error({ err }, "Call session failed");
       await this.cleanup("error");
     }
   }
 
-  /** Binds the RTP listener and bridges Asterisk external media + snoop. */
+  /** Binds the RTP listener and bridges Asterisk external media with the caller. */
   private async setupAsteriskRtp(log: Logger): Promise<void> {
     const em = this.deps.config.asterisk.externalMedia;
     const source = new AsteriskExternalMediaSource(
@@ -135,18 +138,22 @@ export class CallSession {
     });
   }
 
-  /** Chooses and starts the configured audio pipeline (file vs rtp). */
-  private async startAudio(sink: DiscordAudioSink, log: Logger): Promise<void> {
+  /** Chooses and starts the configured audio pipelines (file vs rtp). */
+  private async startAudio(
+    sink: DiscordAudioSink,
+    voiceSession: ActiveVoiceSession,
+    log: Logger,
+  ): Promise<void> {
     const audio = this.deps.config.audio;
 
     if (audio.mode === "file") {
       // TODO: Test mode proves the Discord audio path without Asterisk RTP.
-      this.pipeline = new FileToDiscordAudioPipeline(
+      this.inboundPipeline = new FileToDiscordAudioPipeline(
         audio.testFilePath!,
         sink,
         log,
       );
-      await this.pipeline.start();
+      await this.inboundPipeline.start();
       return;
     }
 
@@ -154,13 +161,31 @@ export class CallSession {
       throw new Error("RTP path not set up before starting audio pipeline");
     }
 
-    this.pipeline = new AsteriskRtpToDiscordAudioPipeline(
+    const botUserId = this.deps.voiceManager.discordUserId;
+    if (!botUserId) {
+      throw new Error("Discord bot user id unavailable for return audio");
+    }
+
+    // Start return path before inbound so RTP listeners are registered before
+    // caller audio begins flowing.
+    this.returnPipeline = new DiscordToAsteriskAudioPipeline({
+      connection: voiceSession.connection,
+      voiceChannel: voiceSession.channel,
+      botUserId,
+      mediaSource: this.mediaSource,
+      asteriskFormat: this.deps.config.asterisk.externalMedia.format,
+      unicastRtpVars: this.externalMedia.unicastRtp,
+      logger: log,
+    });
+    await this.returnPipeline.start();
+
+    this.inboundPipeline = new AsteriskRtpToDiscordAudioPipeline(
       this.mediaSource,
       sink,
       this.deps.config.asterisk.externalMedia.format,
       log,
     );
-    await this.pipeline.start();
+    await this.inboundPipeline.start();
   }
 
   /**
@@ -175,11 +200,18 @@ export class CallSession {
 
     this.channel.removeListener("StasisEnd", this.onHangup);
 
-    if (this.pipeline) {
-      await this.pipeline.stop().catch((err) => {
-        this.log.warn({ err }, "Error stopping audio pipeline");
+    if (this.returnPipeline) {
+      await this.returnPipeline.stop().catch((err) => {
+        this.log.warn({ err }, "Error stopping return audio pipeline");
       });
-      this.pipeline = null;
+      this.returnPipeline = null;
+    }
+
+    if (this.inboundPipeline) {
+      await this.inboundPipeline.stop().catch((err) => {
+        this.log.warn({ err }, "Error stopping inbound audio pipeline");
+      });
+      this.inboundPipeline = null;
     }
 
     if (this.mediaSource) {

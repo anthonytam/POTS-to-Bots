@@ -22,8 +22,9 @@ asterisk:
     advertisedHost: "192.168.1.50"
     portStart: 18000
     portEnd: 18100
-    # slin16 = 16-bit signed linear PCM @ 16kHz.
-    format: "slin16"
+    # ulaw or alaw required for two-way RTP. slin/slin16 are inbound-only
+    # (Asterisk drops return RTP for dynamic payload types like PT 118).
+    format: "ulaw"
 
 discord:
   token: "${DISCORD_TOKEN}"
@@ -53,8 +54,8 @@ channels:
     voiceChannelId: "333333333333333333"
 
 # Audio pipeline selection.
-#   mode: "rtp"  -> real one-way caller audio from Asterisk external media.
-#   mode: "file" -> stream a local test file into Discord (proves the Discord side).
+#   mode: "rtp"  -> two-way caller audio via Asterisk external media (ulaw/alaw).
+#   mode: "file" -> stream a local test file into Discord (inbound test only).
 audio:
   mode: "rtp"
   # Required only when mode is "file".

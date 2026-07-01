@@ -25,10 +25,9 @@ Discord Voice Channel
 
 
 
-## Current status: first draft (one-way audio)
+## Current status: two-way audio
 
-This is the **first draft**. The goal is **one-way audio**: phone caller →
-Discord. There is intentionally **no** Discord → phone return path yet.
+The bridge supports **two-way audio**: phone caller ↔ Discord voice channel.
 
 Implemented:
 
@@ -38,11 +37,10 @@ Implemented:
 - ARI connection + Stasis app.
 - Call lifecycle: answer → IVR → DTMF → Discord join → audio → cleanup.
 - Single active call guard.
-- Two audio pipelines:
-  - **File test mode** (`audio.mode: file`) — streams a local file into Discord
-  to prove the Discord audio path.
-  - **RTP mode** (`audio.mode: rtp`) — Asterisk External Media (RTP) → ffmpeg
-  transcode → Discord.
+- Audio pipelines:
+  - **Inbound (caller → Discord):** Asterisk External Media (RTP) → ffmpeg → Discord.
+  - **Return (Discord → caller):** receive + mix channel users → ffmpeg → RTP → Asterisk snoop → caller.
+  - **File test mode** (`audio.mode: file`) — streams a local file into Discord only (no return path).
 
 Known rough edges are called out in [Known limitations](#known-limitations).
 
@@ -56,12 +54,19 @@ The bridge service owns:
 - Discord client + voice connection management (`src/discord/`).
 - The audio pipeline abstraction (`src/audio/`).
 
-Audio path (RTP mode):
+Audio paths (RTP mode):
 
 ```text
-AsteriskExternalMediaSource (UDP RTP, slin16 PCM)
-  -> ffmpeg transcode (16kHz mono -> 48kHz stereo s16le)
-  -> DiscordAudioSink (AudioPlayer / createAudioResource)
+Inbound (caller -> Discord):
+  AsteriskExternalMediaSource (UDP RTP, ulaw/alaw)
+    -> ffmpeg transcode (8kHz -> 48kHz stereo s16le)
+    -> DiscordAudioSink (AudioPlayer)
+
+Return (Discord -> caller):
+  DiscordAudioSource (Opus decode per user + PcmMixer)
+    -> ffmpeg transcode (48kHz stereo -> 8kHz ulaw/alaw)
+    -> AsteriskRtpSink (static RTP PT 0 or 8)
+    -> Asterisk external media + mixing bridge -> caller
 ```
 
 
@@ -163,7 +168,7 @@ full, commented example.
 | `asterisk.externalMedia.bindHost`                     | Local interface for the RTP listener.          |
 | `asterisk.externalMedia.advertisedHost`               | Address Asterisk sends RTP to (bridge LAN IP). |
 | `asterisk.externalMedia.portStart/portEnd`            | UDP port range for RTP.                        |
-| `asterisk.externalMedia.format`                       | External media format (`slin16`).              |
+| `asterisk.externalMedia.format`                       | `ulaw` or `alaw` for two-way RTP (required).   |
 | `discord.token`                                       | Bot token (`${DISCORD_TOKEN}`).                |
 | `discord.guildId`                                     | Target guild id.                               |
 | `discord.botNickname`                                 | Optional bot nickname.                         |
@@ -171,7 +176,7 @@ full, commented example.
 | `ivr.maxAttempts`                                     | Max IVR retries before hangup.                 |
 | `ivr.digitTimeoutMs`                                  | How long to wait for a DTMF digit.             |
 | `channels."<digit>"`                                  | Maps a DTMF digit to a Discord voice channel.  |
-| `audio.mode`                                          | `rtp` (real caller audio) or `file` (test).    |
+| `audio.mode`                                          | `rtp` (two-way caller audio) or `file` (inbound test only). |
 | `audio.testFilePath`                                  | Local file path, required when `mode: file`.   |
 
 
@@ -224,27 +229,28 @@ the same host, `network_mode: host` is often simpler.
 
 ## Known limitations
 
-- **One-way only.** No Discord → phone return audio (by design for the draft).
 - **One call at a time.** A second concurrent caller is politely hung up.
+- **Use ulaw or alaw for two-way RTP.** Asterisk external media over RTP does
+  not accept return audio for dynamic payload codecs like `slin16` (PT 118).
+  Inbound may work but return RTP is silently dropped. This is an Asterisk
+  limitation (no SDP negotiation on external media channels).
 - **RTP must reach the bridge host.** `asterisk.externalMedia.advertisedHost` must be
   an IPv4 address assigned to the machine running this service (see startup log
   `localIpv4`). Asterisk sends UDP to `advertisedHost:port`; inbound UDP on
   `portStart`–`portEnd` must be allowed. On FreePBX, `rtp set debug on` in the
   Asterisk CLI shows whether packets are sent.
-- **slin16 endianness is unverified.** RTP L16 is big-endian, but Asterisk
-slin payloads are commonly host-endian. If RTP audio is static/noise, flip
-the sample format (`s16le` ↔ `s16be`) in `src/audio/AsteriskRtpToDiscordAudioPipeline.ts`.
-See the TODOs there and in `AsteriskExternalMediaSource.ts`.
 - **No jitter buffer / packet reordering.** RTP payloads are forwarded as they
 arrive; out-of-order or lost packets are not corrected.
+- **Echo risk.** If Discord users use speakers, their mics can pick up caller audio
+  played in the channel and send it back to the phone.
 - No web UI, no database, no auth, no metrics endpoint.
 
 
 
 ## Roadmap
 
-1. Discord → phone return audio (`AudioReturnPipeline`).
-2. Mix multiple Discord speakers into one caller stream.
+1. ~~Discord → phone return audio~~ (done).
+2. ~~Mix multiple Discord speakers into one caller stream~~ (done).
 3. Multiple simultaneous callers.
 4. Per-channel PINs.
 5. Caller ID announcements.

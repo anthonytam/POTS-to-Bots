@@ -2,6 +2,7 @@ import { createSocket, type Socket } from "node:dgram";
 import { Readable } from "node:stream";
 import type { Logger } from "../logging/logger.js";
 import { AudioPipelineError } from "../util/errors.js";
+import type { RtpEndpoint } from "./AsteriskRtpSink.js";
 
 /** Minimum RTP header size in bytes (no CSRC identifiers). */
 const RTP_HEADER_MIN_BYTES = 12;
@@ -28,17 +29,20 @@ export interface ExternalMediaSourceOptions {
  * out as static, flip the sample format (s16le <-> s16be) in the pipeline.
  * TODO: confirm against a live Asterisk and make this authoritative.
  *
- * This source does not decode compressed codecs (ulaw/alaw/opus). For the
- * first draft we request slin16 from Asterisk so the payload is already PCM.
+ * This source strips RTP headers and passes codec payloads (ulaw, alaw, slin,
+ * etc.) to ffmpeg for decoding. Use ulaw/alaw for two-way RTP.
  */
 export class AsteriskExternalMediaSource extends Readable {
   private readonly log: Logger;
   private readonly options: ExternalMediaSourceOptions;
-  private socket: Socket | null = null;
+  private udpSocket: Socket | null = null;
   private boundPort: number | null = null;
   private isClosed = false;
   private packetsReceived = 0;
   private receiveWatchdog: ReturnType<typeof setTimeout> | null = null;
+  private readonly rtpListeners = new Set<
+    (packet: Buffer, rinfo?: RtpEndpoint) => void
+  >();
 
   constructor(options: ExternalMediaSourceOptions, logger: Logger) {
     super();
@@ -87,10 +91,25 @@ export class AsteriskExternalMediaSource extends Readable {
           this.destroy(err);
         });
         socket.on("message", (msg, rinfo) => this.handlePacket(msg, rinfo));
-        this.socket = socket;
+        this.udpSocket = socket;
         resolvePromise(port);
       });
     });
+  }
+
+  /** Registers a callback for each raw inbound RTP packet (before payload decode). */
+  onRtpReceived(
+    listener: (packet: Buffer, rinfo?: RtpEndpoint) => void,
+  ): void {
+    this.rtpListeners.add(listener);
+  }
+
+  /** The bound UDP socket — shared with AsteriskRtpSink for symmetric RTP. */
+  get socket(): Socket {
+    if (!this.udpSocket) {
+      throw new AudioPipelineError("External media socket is not bound yet");
+    }
+    return this.udpSocket;
   }
 
   private handlePacket(
@@ -99,6 +118,13 @@ export class AsteriskExternalMediaSource extends Readable {
   ): void {
     if (this.isClosed || packet.length < RTP_HEADER_MIN_BYTES) {
       return;
+    }
+
+    const endpoint = rinfo
+      ? { address: rinfo.address, port: rinfo.port }
+      : undefined;
+    for (const listener of this.rtpListeners) {
+      listener(packet, endpoint);
     }
 
     const firstByte = packet[0]!;
@@ -206,13 +232,13 @@ export class AsteriskExternalMediaSource extends Readable {
     }
     this.isClosed = true;
     this.clearReceiveWatchdog();
-    if (this.socket) {
+    if (this.udpSocket) {
       try {
-        this.socket.close();
+        this.udpSocket.close();
       } catch {
         // already closed
       }
-      this.socket = null;
+      this.udpSocket = null;
     }
     this.push(null);
     this.log.info("External media source closed");

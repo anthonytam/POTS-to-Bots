@@ -41,6 +41,11 @@ export class DiscordVoiceConnectionManager {
     return this.active?.player ?? null;
   }
 
+  /** Logged-in bot user id (for filtering self from receive subscriptions). */
+  get discordUserId(): string | null {
+    return this.discord.client.user?.id ?? null;
+  }
+
   /**
    * Joins a voice channel, creates an audio player, and subscribes the
    * connection to it. Returns the active session.
@@ -93,9 +98,8 @@ export class DiscordVoiceConnectionManager {
       channelId: voiceChannel.id,
       guildId: guild.id,
       adapterCreator: guild.voiceAdapterCreator,
-      // Deafened bots can still transmit; we deafen because this draft is
-      // one-way (no Discord -> phone). Does not affect outbound audio.
-      selfDeaf: true,
+      // Not self-deafened so the receiver can hear channel users for return audio.
+      selfDeaf: false,
       selfMute: false,
     });
 

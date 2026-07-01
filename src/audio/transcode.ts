@@ -1,4 +1,5 @@
 import prism from "prism-media";
+import type { AsteriskCodec } from "./asteriskCodec.js";
 
 /**
  * Discord voice expects 48kHz, 2-channel, signed 16-bit little-endian PCM
@@ -15,37 +16,61 @@ export interface PcmInputFormat {
 }
 
 /**
- * Creates an ffmpeg transform stream that converts raw PCM in the given input
- * format to the raw PCM format Discord's StreamType.Raw expects.
- *
- * Uses prism-media's FFmpeg wrapper, which spawns the system ffmpeg binary.
- * The `-f` reader options tell ffmpeg how to interpret the raw byte stream
- * (raw PCM has no header).
+ * Creates an ffmpeg transform stream that converts Asterisk external media
+ * audio to the raw PCM format Discord's StreamType.Raw expects.
  */
-export function createPcmToDiscordTranscoder(
-  input: PcmInputFormat,
+export function createAsteriskToDiscordTranscoder(
+  codec: AsteriskCodec,
 ): prism.FFmpeg {
   return new prism.FFmpeg({
     args: [
       "-loglevel",
       "error",
-      // Input: raw PCM on stdin (prism-media wires stdin to pipe:0).
       "-f",
-      input.sampleFormat,
+      codec.ffmpegFormat,
       "-ar",
-      String(input.sampleRate),
+      String(codec.sampleRate),
       "-ac",
-      String(input.channels),
+      String(codec.channels),
       "-i",
       "pipe:0",
-      // Output: raw PCM in Discord's expected format.
-      // prism-media appends "pipe:1" automatically — do not add it here.
       "-f",
       "s16le",
       "-ar",
       String(DISCORD_SAMPLE_RATE),
       "-ac",
       String(DISCORD_CHANNELS),
+    ],
+  });
+}
+
+/**
+ * Converts mixed Discord voice PCM to the format Asterisk external media
+ * expects for outbound RTP.
+ */
+export function createDiscordToAsteriskTranscoder(
+  codec: AsteriskCodec,
+): prism.FFmpeg {
+  return new prism.FFmpeg({
+    args: [
+      "-loglevel",
+      "error",
+      "-f",
+      "s16le",
+      "-ar",
+      String(DISCORD_SAMPLE_RATE),
+      "-ac",
+      String(DISCORD_CHANNELS),
+      "-i",
+      "pipe:0",
+      "-af",
+      "pan=mono|c0=0.5*c0+0.5*c1",
+      "-f",
+      codec.ffmpegFormat,
+      "-ar",
+      String(codec.sampleRate),
+      "-ac",
+      String(codec.channels),
     ],
   });
 }

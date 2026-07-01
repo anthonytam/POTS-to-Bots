@@ -14,7 +14,7 @@ import type { AppConfig } from "./config/schema.js";
  * POTS to Bots entrypoint.
  *
  * Wires up config -> logging -> Discord -> Asterisk ARI, then handles inbound
- * calls one at a time. First draft: one-way caller audio into Discord.
+ * calls one at a time.
  */
 class App {
   private readonly config: AppConfig;

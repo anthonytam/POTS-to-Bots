@@ -2,13 +2,13 @@ import type { Bridge, Channel, Client } from "ari-client";
 import type { Logger } from "../logging/logger.js";
 import { AsteriskError } from "../util/errors.js";
 import type { ExternalMediaConfig } from "../config/schema.js";
-import { readUnicastRtpVars, channels as ariChannels } from "./channelVars.js";
+import { readUnicastRtpVars } from "./channelVars.js";
 
 export interface ExternalMediaResources {
   bridge: Bridge;
   externalChannel: Channel;
-  /** Taps caller audio without putting the caller channel in the bridge. */
-  snoopChannel: Channel;
+  /** UNICASTRTP_* vars from the external media channel (return-path destination). */
+  unicastRtp: Record<string, string | null>;
 }
 
 /**
@@ -16,15 +16,15 @@ export interface ExternalMediaResources {
  *
  *   1. Create a UnicastRTP external media channel that sends audio to
  *      `advertisedHost:localRtpPort` in the configured format.
- *   2. Create a snoop channel on the caller (`spy=in`) to copy their voice.
- *   3. Bridge the snoop + external media channels.
+ *   2. Bridge the caller channel with the external media channel.
  *
- * The caller stays on Stasis (for hangup/IVR) but is not in the media bridge.
- * Snooping is more reliable than bridging the caller directly, especially once
- * playback or other channel operations are involved.
+ * The caller stays in Stasis (for hangup/IVR control) while media flows
+ * through the bridge. Direct bridging (not snoop) is required for two-way
+ * audio: return RTP from the app enters external media and is mixed to the
+ * caller.
  *
- * Both the external media and snoop channels enter Stasis; register their ids
- * via onInternalChannelId so the app's StasisStart handler ignores them.
+ * The external media channel enters Stasis; register its id via
+ * onInternalChannelId so the app's StasisStart handler ignores it.
  */
 export async function setupExternalMedia(params: {
   client: Client;
@@ -73,27 +73,6 @@ export async function setupExternalMedia(params: {
     "Created external media channel",
   );
 
-  let snoopChannel: Channel;
-  try {
-    snoopChannel = await ariChannels(client).snoopChannel({
-      channelId: callerChannel.id,
-      app: stasisApp,
-      spy: "in",
-      whisper: "none",
-    });
-  } catch (err) {
-    await safeHangup(externalChannel, log);
-    throw new AsteriskError("Failed to create snoop channel on caller", {
-      cause: err,
-    });
-  }
-
-  params.onInternalChannelId?.(snoopChannel.id);
-  log.info(
-    { snoopChannelId: snoopChannel.id, callerChannelId: callerChannel.id },
-    "Created snoop channel on caller (spy=in)",
-  );
-
   let bridge: Bridge;
   try {
     bridge = await client.bridges.create({
@@ -101,35 +80,35 @@ export async function setupExternalMedia(params: {
       name: `pots-to-bots-${callerChannel.id}`,
     });
   } catch (err) {
-    await safeHangup(snoopChannel, log);
     await safeHangup(externalChannel, log);
     throw new AsteriskError("Failed to create mixing bridge", { cause: err });
   }
 
   try {
     await bridge.addChannel({
-      channel: [snoopChannel.id, externalChannel.id],
+      channel: [callerChannel.id, externalChannel.id],
     });
   } catch (err) {
     await safeDestroy(bridge, log);
-    await safeHangup(snoopChannel, log);
     await safeHangup(externalChannel, log);
-    throw new AsteriskError("Failed to add channels to bridge", { cause: err });
+    throw new AsteriskError("Failed to add caller and external media to bridge", {
+      cause: err,
+    });
   }
 
   log.info(
     {
       bridgeId: bridge.id,
-      snoopChannelId: snoopChannel.id,
+      callerChannelId: callerChannel.id,
       externalChannelId: externalChannel.id,
     },
-    "Bridged snoop and external media channels",
+    "Bridged caller and external media channels (two-way)",
   );
 
-  return { bridge, externalChannel, snoopChannel };
+  return { bridge, externalChannel, unicastRtp };
 }
 
-/** Tears down bridge + snoop + external media, ignoring already-gone errors. */
+/** Tears down bridge + external media, ignoring already-gone errors. */
 export async function teardownExternalMedia(
   resources: ExternalMediaResources | null,
   logger: Logger,
@@ -138,7 +117,6 @@ export async function teardownExternalMedia(
     return;
   }
   await safeDestroy(resources.bridge, logger);
-  await safeHangup(resources.snoopChannel, logger);
   await safeHangup(resources.externalChannel, logger);
 }
 
