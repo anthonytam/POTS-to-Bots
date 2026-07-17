@@ -39,7 +39,11 @@ export class AsteriskExternalMediaSource extends Readable {
   private boundPort: number | null = null;
   private isClosed = false;
   private packetsReceived = 0;
+  private skippedNonAudioPackets = 0;
   private receiveWatchdog: ReturnType<typeof setTimeout> | null = null;
+  /** When set, only RTP payloads with this PT are pushed downstream (skips
+   * telephone-event / CN / other non-audio packets that would corrupt ffmpeg). */
+  private expectedPayloadType: number | null = null;
   private readonly rtpListeners = new Set<
     (packet: Buffer, rinfo?: RtpEndpoint) => void
   >();
@@ -48,6 +52,14 @@ export class AsteriskExternalMediaSource extends Readable {
     super();
     this.options = options;
     this.log = logger.child({ component: "external-media-source" });
+  }
+
+  /**
+   * Restricts the Readable payload stream to a single RTP payload type.
+   * Raw RTP listeners (return-path learning) still see every packet.
+   */
+  setExpectedPayloadType(payloadType: number | null): void {
+    this.expectedPayloadType = payloadType;
   }
 
   /**
@@ -128,6 +140,30 @@ export class AsteriskExternalMediaSource extends Readable {
     }
 
     const firstByte = packet[0]!;
+    const version = firstByte >> 6;
+    if (version !== 2) {
+      return;
+    }
+
+    const payloadType = packet[1]! & 0x7f;
+    if (
+      this.expectedPayloadType !== null &&
+      payloadType !== this.expectedPayloadType
+    ) {
+      this.skippedNonAudioPackets++;
+      if (this.skippedNonAudioPackets === 1 || this.skippedNonAudioPackets % 50 === 0) {
+        this.log.debug(
+          {
+            payloadType,
+            expectedPayloadType: this.expectedPayloadType,
+            skippedNonAudioPackets: this.skippedNonAudioPackets,
+          },
+          "Skipping non-audio RTP packet (e.g. telephone-event/CN)",
+        );
+      }
+      return;
+    }
+
     const csrcCount = firstByte & 0x0f;
     const hasExtension = (firstByte & 0x10) !== 0;
 

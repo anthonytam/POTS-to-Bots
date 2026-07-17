@@ -48,6 +48,7 @@ export class CallSession {
   private mediaSource: AsteriskExternalMediaSource | null = null;
   private cleanedUp = false;
   private readonly onHangup: () => void;
+  private readonly onDtmf: (event: { digit?: string }) => void;
 
   constructor(channel: Channel, deps: CallSessionDeps) {
     this.channel = channel;
@@ -63,6 +64,16 @@ export class CallSession {
     this.onHangup = () => {
       this.log.info("Caller hung up");
       void this.cleanup("caller-hangup");
+    };
+    this.onDtmf = (event) => {
+      const digit = event?.digit;
+      if (!digit) {
+        return;
+      }
+      const inbound = this.inboundPipeline;
+      if (inbound instanceof AsteriskRtpToDiscordAudioPipeline) {
+        inbound.playDtmf(digit);
+      }
     };
     this.channel.once("StasisEnd", this.onHangup);
   }
@@ -187,6 +198,10 @@ export class CallSession {
       log,
     );
     await this.inboundPipeline.start();
+
+    // After the bridge is live, dial-pad presses should be audible in Discord
+    // (out-of-band DTMF is not present in the RTP audio stream).
+    this.channel.on("ChannelDtmfReceived", this.onDtmf);
   }
 
   /**
@@ -200,6 +215,7 @@ export class CallSession {
     this.log.info({ reason }, "Cleaning up call session");
 
     this.channel.removeListener("StasisEnd", this.onHangup);
+    this.channel.removeListener("ChannelDtmfReceived", this.onDtmf);
 
     if (this.returnPipeline) {
       await this.returnPipeline.stop().catch((err) => {

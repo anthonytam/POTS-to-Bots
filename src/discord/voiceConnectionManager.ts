@@ -23,6 +23,7 @@ export class DiscordVoiceConnectionManager {
   private readonly log: Logger;
   private readonly discord: DiscordClient;
   private active: ActiveVoiceSession | null = null;
+  private readonly sessionEndedCallbacks = new Set<(reason: string) => void>();
 
   constructor(discord: DiscordClient, logger: Logger) {
     this.discord = discord;
@@ -35,6 +36,17 @@ export class DiscordVoiceConnectionManager {
 
   getActiveSession(): ActiveVoiceSession | null {
     return this.active;
+  }
+
+  /**
+   * Notifies callers when Discord tears down the voice connection outside our
+   * own cleanup path (for example, the bot is kicked/disconnected from VC).
+   */
+  onSessionEnded(callback: (reason: string) => void): () => void {
+    this.sessionEndedCallbacks.add(callback);
+    return () => {
+      this.sessionEndedCallbacks.delete(callback);
+    };
   }
 
   getPlayer(): AudioPlayer | null {
@@ -130,14 +142,14 @@ export class DiscordVoiceConnectionManager {
     const player = this.createPlayer();
     connection.subscribe(player);
 
-    this.attachConnectionHandlers(connection);
-
     this.active = {
       guildId: guild.id,
       channel: voiceChannel,
       connection,
       player,
     };
+
+    this.attachConnectionHandlers(connection);
 
     this.log.info(
       { voiceChannelId, channelName: voiceChannel.name },
@@ -173,14 +185,28 @@ export class DiscordVoiceConnectionManager {
   }
 
   private attachConnectionHandlers(connection: VoiceConnection): void {
+    let notifiedEnded = false;
+    const notifyEnded = (reason: string) => {
+      if (notifiedEnded || this.active?.connection !== connection) {
+        return;
+      }
+      notifiedEnded = true;
+      this.active = null;
+      for (const callback of this.sessionEndedCallbacks) {
+        callback(reason);
+      }
+    };
+
     connection.on("error", (err) => {
       this.log.error({ err }, "Voice connection error");
     });
     connection.on(VoiceConnectionStatus.Disconnected, () => {
       this.log.warn("Voice connection disconnected");
+      notifyEnded("discord-disconnected");
     });
     connection.on(VoiceConnectionStatus.Destroyed, () => {
       this.log.info("Voice connection destroyed");
+      notifyEnded("discord-destroyed");
     });
   }
 

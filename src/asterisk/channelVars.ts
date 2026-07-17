@@ -6,6 +6,11 @@ type AriChannels = Client["channels"] & {
     channelId: string;
     variable: string;
   }): Promise<{ value: string }>;
+  setChannelVar(opts: {
+    channelId: string;
+    variable: string;
+    value: string;
+  }): Promise<void>;
   snoopChannel(opts: {
     channelId: string;
     app: string;
@@ -30,6 +35,16 @@ export async function getChannelVar(
   } catch {
     return null;
   }
+}
+
+/** Sets a single Asterisk channel variable via ARI. */
+export async function setChannelVar(
+  client: Client,
+  channelId: string,
+  variable: string,
+  value: string,
+): Promise<void> {
+  await channels(client).setChannelVar({ channelId, variable, value });
 }
 
 /** Fetches UNICASTRTP_* vars set on an external media channel. */

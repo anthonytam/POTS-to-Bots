@@ -63,3 +63,13 @@ audio:
   mode: "rtp"
   # Required only when mode is "file".
   # testFilePath: "./assets/test-tone.wav"
+
+# Discord-initiated outbound dialing (`/call-in <number>`).
+# Omit this section to disable the slash command.
+# ${number} is replaced with sanitized digits (* and # allowed).
+outbound:
+  endpointTemplate: "Local/${number}@from-internal/n"
+  # Optional caller ID presented to the far end.
+  # callerId: "POTS to Bots <1234567890>"
+  dialTimeoutSec: 60
+  maxNumberLength: 16

@@ -74,6 +74,29 @@ const audioSchema = z
   })
   .default({ mode: "rtp" });
 
+/**
+ * Discord-initiated outbound dialing (`/call-in`).
+ * Uses FreePBX-style Local channels by default so outbound routes apply.
+ */
+const outboundSchema = z.object({
+  /**
+   * ARI endpoint template. `${number}` is replaced with the sanitized dial
+   * string (digits / * / # only).
+   */
+  endpointTemplate: z
+    .string()
+    .min(1)
+    .refine((s) => s.includes("${number}"), {
+      message: 'endpointTemplate must include "${number}"',
+    }),
+  /** Caller ID presented to the far end, e.g. `"POTS to Bots" <486>`. */
+  callerId: z.string().optional(),
+  /** Seconds to wait for answer before giving up. */
+  dialTimeoutSec: z.number().int().min(5).max(300).default(60),
+  /** Max length of the sanitized number. */
+  maxNumberLength: z.number().int().min(1).max(32).default(16),
+});
+
 export const configSchema = z
   .object({
     app: appSchema.default({}),
@@ -82,6 +105,7 @@ export const configSchema = z
     ivr: ivrSchema,
     channels: z.record(z.string(), channelSchema),
     audio: audioSchema,
+    outbound: outboundSchema.optional(),
   })
   .superRefine((cfg, ctx) => {
     if (cfg.asterisk.externalMedia.portEnd < cfg.asterisk.externalMedia.portStart) {
@@ -125,3 +149,4 @@ export const configSchema = z
 export type AppConfig = z.infer<typeof configSchema>;
 export type ChannelConfig = z.infer<typeof channelSchema>;
 export type ExternalMediaConfig = z.infer<typeof externalMediaSchema>;
+export type OutboundConfig = z.infer<typeof outboundSchema>;

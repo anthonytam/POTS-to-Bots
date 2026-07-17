@@ -1,13 +1,22 @@
 # POTS to Bots
 
-> A cursed-but-real bridge between FreePBX/Asterisk and Discord voice.
+> You are about to witness a crime against both telephony and computer science.
+
+This is a **fully cursed, completely ridiculous** bridge between a 1876 invention and a 2015 chat app — and somehow it **actually works**. Two-way audio. IVR. Outbound dialing from Discord. RTP. ffmpeg. The whole sad stack.
+
+There is **not a single human-written line of code** in this repository. **100% vibe coded.** Every file was conjured by an LLM with vibes, prayers, and zero peer review. It has features. It has bugs. It has *ulaw*. You have been warned.
+
 > Dial a phone, press a digit, and your call lands in a Discord voice channel.
 
 ## What it does
 
-POTS to Bots lets a caller dial a FreePBX/Asterisk extension, hear a short IVR
-menu, press a digit to pick a Discord voice channel, and have their phone audio
-streamed one-way into that Discord voice channel through a bot.
+POTS to Bots bridges FreePBX/Asterisk and Discord voice both ways:
+
+- **Inbound:** dial a FreePBX extension, hear a short IVR, press a digit, and
+  land in a configured Discord voice channel.
+- **Outbound:** from Discord, run `/call-in <number>` while in a voice channel.
+  The bot joins, dials the number through FreePBX outbound routes, plays
+  ringback into the channel, then bridges two-way audio when answered.
 
 ```text
 Phone / SIP Client
@@ -36,7 +45,8 @@ Implemented:
 - Discord bot login + guild/channel validation.
 - ARI connection + Stasis app.
 - Call lifecycle: answer → IVR → DTMF → Discord join → audio → cleanup.
-- Single active call guard.
+- Outbound `/call-in`: join invoker's VC → dial via ARI create+dial → ringback → bridge.
+- Single active call guard (inbound and outbound share one slot).
 - Audio pipelines:
   - **Inbound (caller → Discord):** Asterisk External Media (RTP) → ffmpeg → Discord.
   - **Return (Discord → caller):** receive + mix channel users → ffmpeg → RTP → Asterisk snoop → caller.
@@ -143,11 +153,22 @@ exten => 486,1,NoOp(POTS to Bots bridge)
   option can point at a different guild).
 
 No privileged gateway intents are required for the first draft (only `Guilds`
-and `GuildVoiceStates`).
+and `GuildVoiceStates`). Invite the bot with the **applications.commands**
+scope so `/call-in` can register.
 
 `@discordjs/voice` **0.19+** is required — Discord voice channels now use the
 DAVE end-to-end encryption protocol (`@snazzah/davey`). Older `@discordjs/voice`
 versions time out with `Voice connection failed to become ready`.
+
+### Outbound `/call-in`
+
+1. Join a Discord voice channel the bot can Connect/Speak in.
+2. Run `/call-in number:5551234` (formatting like spaces/dashes is stripped).
+3. The bot joins, dials `outbound.endpointTemplate` (default
+   `Local/${number}@from-internal` so FreePBX outbound routes apply), plays
+   US-cadence ringback into the channel, then bridges two-way audio on answer.
+
+Omit the `outbound` section in config to disable the command.
 
 ## Configuration reference
 
@@ -177,6 +198,10 @@ full, commented example.
 | `channels."<digit>"`                                  | Maps a DTMF digit to a Discord voice channel (`name`, `guildId`, `voiceChannelId`). |
 | `audio.mode`                                          | `rtp` (two-way caller audio) or `file` (inbound test only). |
 | `audio.testFilePath`                                  | Local file path, required when `mode: file`.   |
+| `outbound.endpointTemplate`                           | ARI endpoint for `/call-in` (must include `${number}`). |
+| `outbound.callerId`                                   | Optional CID presented on outbound dials.      |
+| `outbound.dialTimeoutSec`                             | Seconds to wait for answer (default 60).       |
+| `outbound.maxNumberLength`                            | Max sanitized dial string length (default 16). |
 
 
 
@@ -254,7 +279,7 @@ arrive; out-of-order or lost packets are not corrected.
 4. Per-channel PINs.
 5. Caller ID announcements.
 6. Text channel notifications on join.
-7. Slash commands for status/disconnect.
+7. Slash commands for status/disconnect ( `/call-in` done).
 8. Dynamic channel menu generation.
 9. Web UI for config/testing.
 10. Metrics + health checks.

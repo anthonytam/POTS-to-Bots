@@ -5,9 +5,12 @@ import { ConfigError } from "./errors.js";
  *
  * Used so the YAML config can reference secrets like `${DISCORD_TOKEN}`
  * without ever hardcoding them in the file.
+ *
+ * Only UPPER_SNAKE names are treated as env vars, so template placeholders
+ * like `${number}` in outbound.endpointTemplate are left alone.
  */
 export function interpolateEnv(raw: string): string {
-  return raw.replace(/\$\{([A-Z0-9_]+)\}/gi, (_match, name: string) => {
+  return raw.replace(/\$\{([A-Z][A-Z0-9_]*)\}/g, (_match, name: string) => {
     const value = process.env[name];
     if (value === undefined || value === "") {
       throw new ConfigError(

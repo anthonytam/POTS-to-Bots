@@ -26,6 +26,12 @@ export function createAsteriskToDiscordTranscoder(
     args: [
       "-loglevel",
       "error",
+      // Raw telephony RTP can include brief gaps/glitches around DTMF; keep
+      // ffmpeg alive instead of exiting on corrupt/short frames.
+      "-fflags",
+      "+discardcorrupt+genpts",
+      "-err_detect",
+      "ignore_err",
       "-f",
       codec.ffmpegFormat,
       "-ar",
