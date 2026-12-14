@@ -55,8 +55,17 @@ export class DiscordClient {
 
       this.client.login(this.config.token).catch((err) => {
         this.client.off("clientReady", onReady);
+        const detail =
+          err instanceof Error
+            ? err.message
+            : typeof err === "string"
+              ? err
+              : undefined;
         rejectPromise(
-          new DiscordError("Discord login failed", { cause: err }),
+          new DiscordError(
+            detail ? `Discord login failed: ${detail}` : "Discord login failed",
+            { cause: err },
+          ),
         );
       });
     });

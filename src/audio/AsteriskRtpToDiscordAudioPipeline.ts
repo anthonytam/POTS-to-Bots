@@ -7,32 +7,13 @@ import type { AsteriskExternalMediaSource } from "./AsteriskExternalMediaSource.
 import type { DiscordAudioSink } from "./DiscordAudioSink.js";
 import { synthesizeDtmfTone } from "./dtmfTone.js";
 import { PcmToneMixer } from "./PcmToneMixer.js";
-import {
-  RINGBACK_FRAME_MS,
-  RINGBACK_OFF_MS,
-  RINGBACK_ON_MS,
-  silencePcmFrame,
-  synthesizeRingbackFrame,
-} from "./ringbackTone.js";
 import { createAsteriskToDiscordTranscoder } from "./transcode.js";
 
-export interface RtpToDiscordStartOptions {
-  /**
-   * When false, only the Discord mixer/keepalive runs (for outbound ringback).
-   * Asterisk RTP is not decoded until setRtpEnabled(true).
-   */
-  rtpEnabled?: boolean;
-}
-
 /**
- * Inbound pipeline: Asterisk RTP -> ffmpeg transcode -> tone mix -> Discord.
+ * Asterisk RTP -> ffmpeg transcode -> tone mix -> Discord.
  *
- * The tone mixer is the stable stream Discord's Opus pipeline reads from, so a
- * transient ffmpeg exit (e.g. from non-audio RTP) can be restarted without
- * tearing down Discord playback.
- *
- * A 20ms PCM keepalive runs for the life of the pipeline so Discord's player
- * never starves into Idle during ringback gaps or before RTP arrives.
+ * Kept free of outbound ringback/keepalive so inbound calls are not polluted.
+ * Dial-pad tones are mixed in via {@link playDtmf}.
  */
 export class AsteriskRtpToDiscordAudioPipeline implements AudioPipeline {
   private readonly source: AsteriskExternalMediaSource;
@@ -44,13 +25,6 @@ export class AsteriskRtpToDiscordAudioPipeline implements AudioPipeline {
   private sourceDataHandler: ((chunk: Buffer) => void) | null = null;
   private stopped = false;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
-  private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
-  private ringbackPlaying = false;
-  private ringbackPhaseSample = 0;
-  private ringbackElapsedMs = 0;
-  private rtpEnabled = true;
-  /** Drop initial RTP after enabling so bridge settle / CN does not blast Discord. */
-  private rtpWarmupPacketsRemaining = 0;
 
   constructor(
     source: AsteriskExternalMediaSource,
@@ -64,13 +38,9 @@ export class AsteriskRtpToDiscordAudioPipeline implements AudioPipeline {
     this.log = logger.child({ component: "rtp-audio-pipeline" });
   }
 
-  async start(options?: RtpToDiscordStartOptions): Promise<void> {
-    this.rtpEnabled = options?.rtpEnabled ?? true;
+  async start(): Promise<void> {
     const codec = asteriskCodec(this.asteriskFormat);
-    this.log.info(
-      { codec: codec.name, rtpEnabled: this.rtpEnabled },
-      "Starting RTP -> Discord audio pipeline",
-    );
+    this.log.info({ codec: codec.name }, "Starting RTP -> Discord audio pipeline");
 
     if (codec.rtpPayloadType !== null) {
       this.source.setExpectedPayloadType(codec.rtpPayloadType);
@@ -80,11 +50,8 @@ export class AsteriskRtpToDiscordAudioPipeline implements AudioPipeline {
       this.log.error({ err }, "Tone mixer error");
     });
 
-    if (this.rtpEnabled) {
-      this.startTranscoder();
-    }
+    this.startTranscoder();
     this.sink.play(this.mixer, StreamType.Raw);
-    this.startKeepalive();
   }
 
   /** Writes a synthesized dial-pad tone into the Discord audio stream. */
@@ -101,88 +68,8 @@ export class AsteriskRtpToDiscordAudioPipeline implements AudioPipeline {
     this.log.info({ digit }, "Playing DTMF tone into Discord");
   }
 
-  /** Starts a looping US-cadence ringback tone into Discord until stopped. */
-  startRingback(): void {
-    if (this.stopped || this.ringbackPlaying) {
-      return;
-    }
-    this.ringbackPlaying = true;
-    this.ringbackPhaseSample = 0;
-    this.ringbackElapsedMs = 0;
-    this.log.info("Starting ringback tone into Discord");
-  }
-
-  /** Stops local ringback (e.g. when the far end answers). Takes effect next frame. */
-  stopRingback(): void {
-    if (!this.ringbackPlaying) {
-      return;
-    }
-    this.ringbackPlaying = false;
-    this.log.info("Stopped ringback tone");
-  }
-
-  /**
-   * Enables/disables Asterisk RTP → Discord. Disabling tears down ffmpeg so a
-   * later enable starts a fresh transcoder (avoids starved-ffmpeg glitches).
-   */
-  setRtpEnabled(enabled: boolean): void {
-    if (this.stopped || this.rtpEnabled === enabled) {
-      return;
-    }
-    this.rtpEnabled = enabled;
-    this.log.info({ enabled }, "RTP → Discord forwarding changed");
-
-    if (enabled) {
-      this.stopRingback();
-      // Brief settle after bridge; keep small so Follow Me ring music is not clipped.
-      this.rtpWarmupPacketsRemaining = 5;
-      this.startTranscoder();
-      return;
-    }
-
-    this.rtpWarmupPacketsRemaining = 0;
-    if (this.restartTimer) {
-      clearTimeout(this.restartTimer);
-      this.restartTimer = null;
-    }
-    this.teardownTranscoder();
-  }
-
-  /**
-   * Feeds Discord continuously: silence by default, ringback frames while
-   * ringing. Without this, StreamType.Raw underruns put the player in Idle and
-   * later RTP never becomes audible.
-   */
-  private startKeepalive(): void {
-    if (this.keepaliveTimer) {
-      return;
-    }
-    this.keepaliveTimer = setInterval(() => {
-      if (this.stopped) {
-        return;
-      }
-
-      if (this.ringbackPlaying) {
-        const cycleMs = RINGBACK_ON_MS + RINGBACK_OFF_MS;
-        const inTone = this.ringbackElapsedMs % cycleMs < RINGBACK_ON_MS;
-        this.ringbackElapsedMs += RINGBACK_FRAME_MS;
-        if (inTone) {
-          const { pcm, nextPhaseSample } = synthesizeRingbackFrame(
-            this.ringbackPhaseSample,
-          );
-          this.ringbackPhaseSample = nextPhaseSample;
-          this.mixer.inject(pcm);
-          return;
-        }
-      }
-
-      this.mixer.inject(silencePcmFrame());
-    }, RINGBACK_FRAME_MS);
-    this.keepaliveTimer.unref?.();
-  }
-
   private startTranscoder(): void {
-    if (this.stopped || !this.rtpEnabled) {
+    if (this.stopped) {
       return;
     }
 
@@ -194,7 +81,7 @@ export class AsteriskRtpToDiscordAudioPipeline implements AudioPipeline {
 
     let failed = false;
     const onFailure = (err?: Error) => {
-      if (this.stopped || !this.rtpEnabled || this.transcoder !== transcoder || failed) {
+      if (this.stopped || this.transcoder !== transcoder || failed) {
         return;
       }
       failed = true;
@@ -210,19 +97,13 @@ export class AsteriskRtpToDiscordAudioPipeline implements AudioPipeline {
     };
 
     transcoder.on("error", (err: Error) => onFailure(err));
+    // prism maps 'end' to ffmpeg stdout — that fires when the process exits.
     transcoder.on("end", () => onFailure());
 
+    // Manual data pump (not .pipe) so a dead ffmpeg stdin does not destroy the
+    // RTP source Readable via pipe teardown semantics.
     const onSourceData = (chunk: Buffer) => {
-      if (
-        this.stopped ||
-        !this.rtpEnabled ||
-        this.transcoder !== transcoder ||
-        failed
-      ) {
-        return;
-      }
-      if (this.rtpWarmupPacketsRemaining > 0) {
-        this.rtpWarmupPacketsRemaining--;
+      if (this.stopped || this.transcoder !== transcoder || failed) {
         return;
       }
       try {
@@ -233,18 +114,21 @@ export class AsteriskRtpToDiscordAudioPipeline implements AudioPipeline {
     };
     this.source.on("data", onSourceData);
     this.sourceDataHandler = onSourceData;
+    // Enable only after the consumer is attached so early/stale RTP is not
+    // buffered in the Readable and dumped into ffmpeg on first play.
+    this.source.enablePayloadStream();
 
     transcoder.pipe(this.mixer, { end: false });
   }
 
   private scheduleRestart(): void {
-    if (this.stopped || !this.rtpEnabled || this.restartTimer) {
+    if (this.stopped || this.restartTimer) {
       return;
     }
     this.teardownTranscoder();
     this.restartTimer = setTimeout(() => {
       this.restartTimer = null;
-      if (this.stopped || !this.rtpEnabled) {
+      if (this.stopped) {
         return;
       }
       this.log.info("Restarting RTP -> Discord transcoder");
@@ -253,6 +137,7 @@ export class AsteriskRtpToDiscordAudioPipeline implements AudioPipeline {
   }
 
   private teardownTranscoder(): void {
+    this.source.disablePayloadStream();
     if (this.sourceDataHandler) {
       this.source.off("data", this.sourceDataHandler);
       this.sourceDataHandler = null;
@@ -278,13 +163,6 @@ export class AsteriskRtpToDiscordAudioPipeline implements AudioPipeline {
       return;
     }
     this.stopped = true;
-    this.ringbackPlaying = false;
-    this.rtpEnabled = false;
-
-    if (this.keepaliveTimer) {
-      clearInterval(this.keepaliveTimer);
-      this.keepaliveTimer = null;
-    }
 
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
@@ -300,6 +178,7 @@ export class AsteriskRtpToDiscordAudioPipeline implements AudioPipeline {
       // already closed
     }
 
+    this.source.disablePayloadStream();
     this.source.setExpectedPayloadType(null);
     this.log.info("Stopped RTP -> Discord audio pipeline");
   }

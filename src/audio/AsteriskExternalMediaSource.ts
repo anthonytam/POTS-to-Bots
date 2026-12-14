@@ -40,10 +40,26 @@ export class AsteriskExternalMediaSource extends Readable {
   private isClosed = false;
   private packetsReceived = 0;
   private skippedNonAudioPackets = 0;
+  private loggedFirstHeader = false;
+  private loggedNonRtp = false;
   private receiveWatchdog: ReturnType<typeof setTimeout> | null = null;
   /** When set, only RTP payloads with this PT are pushed downstream (skips
    * telephone-event / CN / other non-audio packets that would corrupt ffmpeg). */
   private expectedPayloadType: number | null = null;
+  /**
+   * When set, only accept RTP from this Asterisk endpoint (UNICASTRTP_LOCAL).
+   * Port 18000 is reused across calls; a stale sender on another RTP port can
+   * otherwise interleave garbage/tone into the Discord path.
+   */
+  private expectedRemote: RtpEndpoint | null = null;
+  /**
+   * When false, UDP/RTP is still observed for return-path learning, but payloads
+   * are not pushed into the Readable. Prevents buffering stale or early packets
+   * into ffmpeg before the Discord transcoder is attached.
+   */
+  private payloadStreamEnabled = false;
+  private droppedBeforeEnable = 0;
+  private droppedWrongRemote = 0;
   private readonly rtpListeners = new Set<
     (packet: Buffer, rinfo?: RtpEndpoint) => void
   >();
@@ -60,6 +76,48 @@ export class AsteriskExternalMediaSource extends Readable {
    */
   setExpectedPayloadType(payloadType: number | null): void {
     this.expectedPayloadType = payloadType;
+  }
+
+  /**
+   * Accept RTP only from Asterisk's UNICASTRTP_LOCAL address/port for this call.
+   */
+  setExpectedRemote(remote: RtpEndpoint | null): void {
+    this.expectedRemote = remote;
+    this.droppedWrongRemote = 0;
+    if (remote) {
+      this.log.info(
+        { expectedRemote: remote },
+        "Pinned RTP source to Asterisk UNICASTRTP_LOCAL",
+      );
+    }
+  }
+
+  /**
+   * Begin forwarding RTP payloads to the Readable (Discord transcoder).
+   * Call only after a consumer is attached so packets are not buffered.
+   */
+  enablePayloadStream(): void {
+    if (this.payloadStreamEnabled) {
+      return;
+    }
+    this.payloadStreamEnabled = true;
+    if (this.droppedBeforeEnable > 0 || this.droppedWrongRemote > 0) {
+      this.log.info(
+        {
+          droppedBeforeEnable: this.droppedBeforeEnable,
+          droppedWrongRemote: this.droppedWrongRemote,
+        },
+        "Enabled RTP payload stream",
+      );
+      this.droppedBeforeEnable = 0;
+    } else {
+      this.log.info("Enabled RTP payload stream");
+    }
+  }
+
+  /** Stop forwarding RTP payloads to the Readable. */
+  disablePayloadStream(): void {
+    this.payloadStreamEnabled = false;
   }
 
   /**
@@ -135,6 +193,34 @@ export class AsteriskExternalMediaSource extends Readable {
     const endpoint = rinfo
       ? { address: rinfo.address, port: rinfo.port }
       : undefined;
+
+    // After external media is created we know Asterisk's RTP source. Ignore any
+    // other UDP (stale sessions still spraying the reused listen port).
+    if (
+      this.expectedRemote &&
+      (!endpoint ||
+        endpoint.address !== this.expectedRemote.address ||
+        endpoint.port !== this.expectedRemote.port)
+    ) {
+      this.droppedWrongRemote++;
+      if (
+        this.droppedWrongRemote === 1 ||
+        this.droppedWrongRemote % 100 === 0
+      ) {
+        this.log.warn(
+          {
+            from: endpoint
+              ? `${endpoint.address}:${endpoint.port}`
+              : undefined,
+            expectedRemote: this.expectedRemote,
+            droppedWrongRemote: this.droppedWrongRemote,
+          },
+          "Ignoring RTP from unexpected remote (stale sender on reused port?)",
+        );
+      }
+      return;
+    }
+
     for (const listener of this.rtpListeners) {
       listener(packet, endpoint);
     }
@@ -142,23 +228,72 @@ export class AsteriskExternalMediaSource extends Readable {
     const firstByte = packet[0]!;
     const version = firstByte >> 6;
     if (version !== 2) {
+      if (!this.loggedNonRtp) {
+        this.loggedNonRtp = true;
+        this.log.warn(
+          {
+            version,
+            bytes: packet.length,
+            from: rinfo ? `${rinfo.address}:${rinfo.port}` : undefined,
+          },
+          "Ignoring non-RTPv2 UDP packet from Asterisk",
+        );
+      }
       return;
     }
 
     const payloadType = packet[1]! & 0x7f;
+    const marker = (packet[1]! & 0x80) !== 0;
+    if (!this.loggedFirstHeader) {
+      this.loggedFirstHeader = true;
+      this.log.info(
+        {
+          payloadType,
+          expectedPayloadType: this.expectedPayloadType,
+          expectedRemote: this.expectedRemote,
+          marker,
+          bytes: packet.length,
+          from: rinfo ? `${rinfo.address}:${rinfo.port}` : undefined,
+        },
+        "First RTPv2 packet header from Asterisk",
+      );
+    }
+
     if (
       this.expectedPayloadType !== null &&
       payloadType !== this.expectedPayloadType
     ) {
       this.skippedNonAudioPackets++;
-      if (this.skippedNonAudioPackets === 1 || this.skippedNonAudioPackets % 50 === 0) {
-        this.log.debug(
+      if (
+        this.skippedNonAudioPackets === 1 ||
+        this.skippedNonAudioPackets % 50 === 0
+      ) {
+        this.log.warn(
           {
             payloadType,
             expectedPayloadType: this.expectedPayloadType,
             skippedNonAudioPackets: this.skippedNonAudioPackets,
+            bytes: packet.length,
+            from: rinfo ? `${rinfo.address}:${rinfo.port}` : undefined,
           },
-          "Skipping non-audio RTP packet (e.g. telephone-event/CN)",
+          "Skipping RTP packet: payload type does not match external media codec",
+        );
+      }
+      return;
+    }
+
+    // Drop payloads until the Discord transcoder is attached. Early UDP often
+    // arrives before external media is fully set up (stale port reuse) and would
+    // otherwise buffer into ffmpeg as a burst of garbage/tone when playback starts.
+    if (!this.payloadStreamEnabled) {
+      this.droppedBeforeEnable++;
+      if (this.droppedBeforeEnable === 1) {
+        this.log.debug(
+          {
+            payloadType,
+            from: rinfo ? `${rinfo.address}:${rinfo.port}` : undefined,
+          },
+          "Dropping RTP payload until Discord pipeline enables the stream",
         );
       }
       return;

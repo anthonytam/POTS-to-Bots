@@ -4,10 +4,13 @@ import type { AppConfig } from "../config/schema.js";
 import type { DiscordVoiceConnectionManager } from "../discord/voiceConnectionManager.js";
 import type { ActiveVoiceSession } from "../discord/types.js";
 import { DiscordAudioSink } from "../audio/DiscordAudioSink.js";
+import { DiscordRingbackPlayer } from "../audio/DiscordRingbackPlayer.js";
 import { AsteriskExternalMediaSource } from "../audio/AsteriskExternalMediaSource.js";
 import { AsteriskRtpToDiscordAudioPipeline } from "../audio/AsteriskRtpToDiscordAudioPipeline.js";
 import { DiscordToAsteriskAudioPipeline } from "../audio/DiscordToAsteriskAudioPipeline.js";
 import type { AudioPipeline } from "../audio/AudioPipeline.js";
+import { asteriskCodec } from "../audio/asteriskCodec.js";
+import { rtpEndpointFromUnicastLocalVars } from "../audio/AsteriskRtpSink.js";
 import { AsteriskError } from "../util/errors.js";
 import {
   setupExternalMediaBridge,
@@ -39,12 +42,10 @@ export interface OutboundCallSessionDeps {
 
 /**
  * Discord-initiated outbound call:
- * join VC → local ringback → ARI originate → on answer, bridge into external media.
+ * join VC → local ringback → ARI originate → on answer, bridge + RTP pipelines.
  *
- * We use originate (not create+dial) so the channel enters Stasis when the
- * dialplan answers — including FreePBX Follow Me auto-answer that plays ring
- * music before a human picks up. Synthetic ringback runs until the bridge is
- * up and Asterisk RTP (ring music or voice) replaces it.
+ * Ringback uses a dedicated Discord player stream so it cannot affect the
+ * shared Asterisk RTP → Discord pipeline used by inbound calls.
  */
 export class OutboundCallSession {
   readonly sessionId = cryptoRandomId();
@@ -56,13 +57,14 @@ export class OutboundCallSession {
   private outboundChannelId: string | null = null;
   private inboundPipeline: AudioPipeline | null = null;
   private returnPipeline: AudioPipeline | null = null;
+  private ringback: DiscordRingbackPlayer | null = null;
+  private discordSink: DiscordAudioSink | null = null;
   private externalMedia: ExternalMediaResources | null = null;
   private mediaSource: AsteriskExternalMediaSource | null = null;
   private voiceSession: ActiveVoiceSession | null = null;
   private cleanedUp = false;
   /** True once the far-end channel is bridged (may be Follow Me auto-answer). */
   private bridged = false;
-  private ringbackDone = false;
 
   private readonly onHangup: () => void;
   private readonly onStasisStart: (
@@ -143,9 +145,9 @@ export class OutboundCallSession {
 
       await this.setupAsteriskRtp();
       this.voiceSession = voiceSession;
-      const sink = new DiscordAudioSink(voiceSession.player, this.log);
-      await this.startRingbackAudio(sink);
-      this.startRingback();
+      this.discordSink = new DiscordAudioSink(voiceSession.player, this.log);
+      this.ringback = new DiscordRingbackPlayer(this.log);
+      this.ringback.start(this.discordSink);
 
       this.farChannel = await this.originate(endpoint, number, outbound.callerId);
 
@@ -202,7 +204,7 @@ export class OutboundCallSession {
 
   /**
    * Dialplan answered (human pickup, voicemail, or Follow Me auto-answer with
-   * ring music). Bridge into external media so Discord hears real audio.
+   * ring music). Bridge into external media and start two-way RTP pipelines.
    */
   private async onFarEndAnswered(channel: Channel): Promise<void> {
     if (this.bridged || this.cleanedUp) {
@@ -211,10 +213,21 @@ export class OutboundCallSession {
     this.bridged = true;
     this.farChannel = channel;
 
-    if (!this.externalMedia || !this.mediaSource || !this.voiceSession) {
+    if (
+      !this.externalMedia ||
+      !this.mediaSource ||
+      !this.voiceSession ||
+      !this.discordSink
+    ) {
       this.log.error("Audio resources missing when far end entered Stasis");
       await this.cleanup("error");
       return;
+    }
+
+    try {
+      await channel.answer();
+    } catch (err) {
+      this.log.debug({ err }, "Outbound channel answer after StasisStart (optional)");
     }
 
     try {
@@ -225,18 +238,12 @@ export class OutboundCallSession {
       return;
     }
 
-    const inbound = this.inboundPipeline;
-    if (inbound instanceof AsteriskRtpToDiscordAudioPipeline) {
-      // Stop synthetic ringback only as we enable real RTP (Follow Me music or voice).
-      inbound.setRtpEnabled(true);
-    } else {
-      this.stopLocalRingback();
-    }
+    this.stopLocalRingback();
 
     try {
-      await this.startReturnAudio(this.voiceSession);
+      await this.startBridgedAudio(this.voiceSession, this.discordSink);
     } catch (err) {
-      this.log.error({ err }, "Failed to start return audio after bridge");
+      this.log.error({ err }, "Failed to start bridged audio after answer");
       await this.cleanup("error");
       return;
     }
@@ -246,7 +253,7 @@ export class OutboundCallSession {
 
     this.log.info(
       { channelId: channel.id },
-      "Outbound channel bridged; passing through Asterisk audio (Follow Me ring music or talk)",
+      "Outbound channel bridged; two-way RTP active",
     );
   }
 
@@ -270,32 +277,30 @@ export class OutboundCallSession {
       bridgeName: `pots-to-bots-outbound-${this.sessionId}`,
       onInternalChannelId: this.deps.registerInternalChannel,
     });
-  }
 
-  /** Ringback-only Discord playback; RTP from Asterisk stays muted until answer. */
-  private async startRingbackAudio(sink: DiscordAudioSink): Promise<void> {
-    if (!this.mediaSource) {
-      throw new Error("RTP path not set up before starting ringback audio");
+    const codec = asteriskCodec(em.format);
+    if (codec.rtpPayloadType !== null) {
+      source.setExpectedPayloadType(codec.rtpPayloadType);
     }
-
-    const inbound = new AsteriskRtpToDiscordAudioPipeline(
-      this.mediaSource,
-      sink,
-      this.deps.config.asterisk.externalMedia.format,
-      this.log,
+    const expectedRemote = rtpEndpointFromUnicastLocalVars(
+      this.externalMedia.unicastRtp,
     );
-    this.inboundPipeline = inbound;
-    await inbound.start({ rtpEnabled: false });
+    if (expectedRemote) {
+      source.setExpectedRemote(expectedRemote);
+    } else {
+      this.log.warn(
+        "UNICASTRTP_LOCAL_* missing; cannot pin RTP source (stale UDP may leak in)",
+      );
+    }
   }
 
-  private async startReturnAudio(
+  /** Starts Discord ↔ Asterisk RTP after the far end is in the mixing bridge. */
+  private async startBridgedAudio(
     voiceSession: ActiveVoiceSession,
+    sink: DiscordAudioSink,
   ): Promise<void> {
     if (!this.mediaSource || !this.externalMedia) {
-      throw new Error("RTP path not set up before starting return audio");
-    }
-    if (this.returnPipeline) {
-      return;
+      throw new Error("RTP path not set up before starting bridged audio");
     }
 
     const botUserId = this.deps.voiceManager.discordUserId;
@@ -313,23 +318,20 @@ export class OutboundCallSession {
       logger: this.log,
     });
     await this.returnPipeline.start();
-  }
 
-  private startRingback(): void {
-    if (this.bridged || this.cleanedUp || this.ringbackDone) {
-      return;
-    }
-    const inbound = this.inboundPipeline;
-    if (inbound instanceof AsteriskRtpToDiscordAudioPipeline) {
-      inbound.startRingback();
-    }
+    this.inboundPipeline = new AsteriskRtpToDiscordAudioPipeline(
+      this.mediaSource,
+      sink,
+      this.deps.config.asterisk.externalMedia.format,
+      this.log,
+    );
+    await this.inboundPipeline.start();
   }
 
   private stopLocalRingback(): void {
-    this.ringbackDone = true;
-    const inbound = this.inboundPipeline;
-    if (inbound instanceof AsteriskRtpToDiscordAudioPipeline) {
-      inbound.stopRingback();
+    if (this.ringback) {
+      this.ringback.stop();
+      this.ringback = null;
     }
   }
 
@@ -380,6 +382,7 @@ export class OutboundCallSession {
 
     await teardownExternalMedia(this.externalMedia, this.log);
     this.externalMedia = null;
+    this.discordSink = null;
 
     await this.deps.voiceManager.leave(reason).catch((err) => {
       this.log.warn({ err }, "Error leaving Discord voice channel");

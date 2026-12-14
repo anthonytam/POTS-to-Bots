@@ -51,6 +51,16 @@ class App {
   }
 
   async start(): Promise<void> {
+    // Connect ARI before Discord so a Discord hang/failure still surfaces the
+    // Asterisk status clearly, and inbound Stasis is ready as soon as possible.
+    this.ari = await connectAri(
+      this.config.asterisk,
+      this.config.app.stasisApp,
+      this.log,
+    );
+    this.registerStasisHandlers(this.ari);
+    this.ari.start(this.config.app.stasisApp);
+
     await this.discord.login();
 
     await this.discord.validateChannels(
@@ -77,15 +87,6 @@ class App {
       em.portEnd,
       this.log,
     );
-
-    this.ari = await connectAri(
-      this.config.asterisk,
-      this.config.app.stasisApp,
-      this.log,
-    );
-
-    this.registerStasisHandlers(this.ari);
-    this.ari.start(this.config.app.stasisApp);
 
     this.log.info(
       {
@@ -287,7 +288,16 @@ main().catch((err) => {
   // Config/logger may not exist yet, so use a bare logger for startup errors.
   const logger = createLogger();
   if (err instanceof AppError) {
-    logger.error({ err: { name: err.name, message: err.message } }, err.message);
+    const cause =
+      err.cause instanceof Error
+        ? { name: err.cause.name, message: err.cause.message }
+        : err.cause !== undefined
+          ? { message: String(err.cause) }
+          : undefined;
+    logger.error(
+      { err: { name: err.name, message: err.message, cause } },
+      err.message,
+    );
   } else {
     logger.error({ err }, "Fatal startup error");
   }

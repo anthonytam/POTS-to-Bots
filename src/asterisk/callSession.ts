@@ -9,6 +9,8 @@ import { AsteriskExternalMediaSource } from "../audio/AsteriskExternalMediaSourc
 import { AsteriskRtpToDiscordAudioPipeline } from "../audio/AsteriskRtpToDiscordAudioPipeline.js";
 import { DiscordToAsteriskAudioPipeline } from "../audio/DiscordToAsteriskAudioPipeline.js";
 import type { AudioPipeline } from "../audio/AudioPipeline.js";
+import { asteriskCodec } from "../audio/asteriskCodec.js";
+import { rtpEndpointFromUnicastLocalVars } from "../audio/AsteriskRtpSink.js";
 import {
   setupExternalMedia,
   teardownExternalMedia,
@@ -148,6 +150,21 @@ export class CallSession {
       logger: log,
       onInternalChannelId: this.deps.registerInternalChannel,
     });
+
+    const codec = asteriskCodec(em.format);
+    if (codec.rtpPayloadType !== null) {
+      source.setExpectedPayloadType(codec.rtpPayloadType);
+    }
+    const expectedRemote = rtpEndpointFromUnicastLocalVars(
+      this.externalMedia.unicastRtp,
+    );
+    if (expectedRemote) {
+      source.setExpectedRemote(expectedRemote);
+    } else {
+      log.warn(
+        "UNICASTRTP_LOCAL_* missing; cannot pin RTP source (stale UDP may leak in)",
+      );
+    }
   }
 
   /** Chooses and starts the configured audio pipelines (file vs rtp). */
