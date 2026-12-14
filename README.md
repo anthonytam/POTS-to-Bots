@@ -83,7 +83,7 @@ Return (Discord -> caller):
 
 ## Prerequisites
 
-- Node.js 22 LTS or newer (developed against Node 24).
+- Node.js 22.12.0 or newer (developed against Node 24).
 - `ffmpeg` available on the host (or in the Docker image, which includes it).
 - A FreePBX/Asterisk system with ARI enabled and reachable on the network.
 - A Discord bot token and a guild the bot has been invited to.
@@ -235,6 +235,24 @@ npm start
 Set `audio.mode: file` and `audio.testFilePath` to a local audio file (wav/mp3).
 After you select a channel via the IVR, the bot will stream that file into
 Discord — a quick way to confirm the Discord path works before wiring RTP.
+
+## Dependency maintenance
+
+Run `npm ci`, `npm run typecheck`, `npm test`, and `npm audit` after changing
+versions. The compatibility tests cover configuration defaults and validation,
+Opus encoding/decoding, encryption, and ARI HTTP authentication and scoped
+WebSocket events against a local mock server. They do not place phone calls.
+
+`ari-client` 2.2.0 still depends on deprecated packages. Scoped npm overrides
+replace its `request` dependency with the maintained `@cypress/request` fork,
+upgrade UUID to the CommonJS-compatible v11 API, and update its v6 WebSocket
+client. The cookie jar used by Swagger is also updated. Keep these overrides
+until the upstream client replaces the affected dependencies, and run the ARI
+compatibility tests whenever they change.
+
+`opusscript` stays on 0.0.8 because `prism-media` 1.3.5 requires that version
+range. Node type definitions follow the Node 24 container runtime. Docker uses
+`npm ci` so it installs the reviewed lockfile exactly.
 
 ## How to run with Docker
 

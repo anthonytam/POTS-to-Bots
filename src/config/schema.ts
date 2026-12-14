@@ -99,7 +99,7 @@ const outboundSchema = z.object({
 
 export const configSchema = z
   .object({
-    app: appSchema.default({}),
+    app: appSchema.prefault({}),
     asterisk: asteriskSchema,
     discord: discordSchema,
     ivr: ivrSchema,
